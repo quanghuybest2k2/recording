@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Screen Recorder</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Inline tiny favicon (prevents browser from requesting /favicon.ico and 404) -->
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%233b82f6'/><text x='50' y='60' font-size='60' text-anchor='middle' fill='white'>▶</text></svg>"
+    />
+  </head>
+  <body class="bg-gray-100 flex items-center justify-center min-h-screen">
+    <div class="bg-white rounded-2xl shadow-xl p-8 w-full max-w-lg text-center">
+      <h1 class="text-2xl font-bold mb-6 text-gray-800">Screen Recorder</h1>
+
+      <div class="space-x-4">
+        <button
+          id="startBtn"
+          class="px-5 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition"
+        >
+          Start Recording
+        </button>
+        <button
+          id="stopBtn"
+          class="px-5 py-2 rounded-lg bg-red-500 text-white hover:bg-red-600 transition hidden"
+        >
+          Stop Recording
+        </button>
+      </div>
+
+      <div class="mt-4 flex items-center justify-center space-x-4">
+        <label class="inline-flex items-center space-x-2 text-sm text-gray-700">
+          <input
+            id="micToggle"
+            type="checkbox"
+            checked
+            class="form-checkbox h-4 w-4"
+          />
+          <span>Record microphone</span>
+        </label>
+      </div>
+
+      <div class="mt-4 grid grid-cols-2 gap-4">
+        <div>
+          <div class="text-xs text-gray-500 mb-1">System / Display audio</div>
+          <div
+            id="meterDisplay"
+            class="h-3 bg-gray-200 rounded overflow-hidden"
+          >
+            <div id="meterDisplayLevel" class="h-3 bg-blue-600 w-0"></div>
+          </div>
+        </div>
+        <div>
+          <div class="text-xs text-gray-500 mb-1">Microphone</div>
+          <div id="meterMic" class="h-3 bg-gray-200 rounded overflow-hidden">
+            <div id="meterMicLevel" class="h-3 bg-green-600 w-0"></div>
+          </div>
+        </div>
+      </div>
+
+      <p id="status" class="mt-4 text-gray-600"></p>
+      <!-- Spinner shown while waiting for user to choose screen/window -->
+      <div id="spinner" class="mt-4 hidden" aria-hidden="true">
+        <div class="inline-flex items-center space-x-2">
+          <svg
+            class="animate-spin h-6 w-6 text-blue-600"
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+          >
+            <circle
+              class="opacity-25"
+              cx="12"
+              cy="12"
+              r="10"
+              stroke="currentColor"
+              stroke-width="4"
+            ></circle>
+            <path
+              class="opacity-75"
+              fill="currentColor"
+              d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"
+            ></path>
+          </svg>
+          <span id="spinnerText" class="text-gray-600"
+            >Waiting for screen selection...</span
+          >
+        </div>
+      </div>
+      <video
+        id="preview"
+        class="mt-6 w-full rounded-lg shadow"
+        controls
+        hidden
+      ></video>
+      <a
+        id="downloadBtn"
+        class="mt-4 inline-block px-5 py-2 rounded-lg bg-green-600 text-white hover:bg-green-700 transition hidden"
+      >
+        Download
+      </a>
+    </div>
+
+    <!-- FFmpeg conversion removed: use WebM download only to avoid unreliable in-browser conversion -->
+
+    <script>
+      const startBtn = document.getElementById("startBtn");
+      const stopBtn = document.getElementById("stopBtn");
+      const statusEl = document.getElementById("status");
+      const preview = document.getElementById("preview");
+
+      let mediaRecorder;
+      let chunks = [];
+      let currentDownloadUrl = null;
+      let displayStream = null;
+      let micStream = null;
+      let audioContext = null;
+      let mixedStream = null;
+      let displayAnalyser = null;
+      let micAnalyser = null;
+      let meterAnimationId = null;
+
+      // MP4 conversion was removed — the page uses the raw WebM recording and offers it via the Download button.
+
+      startBtn.onclick = async () => {
+        try {
+          // Show spinner and disable start button while awaiting user's screen/window selection
+          const spinner = document.getElementById("spinner");
+          const spinnerText = document.getElementById("spinnerText");
+          spinner.classList.remove("hidden");
+          spinner.setAttribute("aria-hidden", "false");
+          startBtn.disabled = true;
+          // If there is a previous generated file, revoke its URL and hide the download button
+          if (currentDownloadUrl) {
+            try {
+              URL.revokeObjectURL(currentDownloadUrl);
+            } catch (e) {
+              /* ignore */
+            }
+            currentDownloadUrl = null;
+            const downloadBtn = document.getElementById("downloadBtn");
+            downloadBtn.classList.add("hidden");
+            downloadBtn.removeAttribute("href");
+            downloadBtn.removeAttribute("download");
+          }
+
+          // Ensure we're in a secure context; getDisplayMedia requires HTTPS or localhost.
+          if (!window.isSecureContext) {
+            statusEl.textContent =
+              "Screen capture requires a secure context (HTTPS or localhost).";
+            return;
+          }
+
+          // Get display stream (may include system audio) and try to get microphone
+          displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+          });
+
+          try {
+            micStream = await navigator.mediaDevices.getUserMedia({
+              audio: true,
+            });
+          } catch (e) {
+            micStream = null; // user denied mic or not available
+            console.warn("Microphone unavailable or denied:", e);
+          }
+
+          // user accepted selection — hide spinner
+          spinner.classList.add("hidden");
+          spinner.setAttribute("aria-hidden", "true");
+          startBtn.disabled = false;
+
+          // Mix audio tracks (display + mic) into a single audio track when possible
+          audioContext = new (window.AudioContext ||
+            window.webkitAudioContext)();
+          const destination = audioContext.createMediaStreamDestination();
+          let hasMixedAudio = false;
+
+          // Prepare analysers for meters
+          displayAnalyser = audioContext.createAnalyser();
+          displayAnalyser.fftSize = 256;
+          micAnalyser = audioContext.createAnalyser();
+          micAnalyser.fftSize = 256;
+
+          if (displayStream && displayStream.getAudioTracks().length > 0) {
+            try {
+              const ds = new MediaStream(displayStream.getAudioTracks());
+              const src = audioContext.createMediaStreamSource(ds);
+              src.connect(displayAnalyser);
+              displayAnalyser.connect(destination);
+              hasMixedAudio = true;
+            } catch (e) {
+              console.warn("Could not use display audio:", e);
+            }
+          }
+
+          const micToggle = document.getElementById("micToggle");
+          const wantMic = micToggle && micToggle.checked;
+
+          if (wantMic && micStream && micStream.getAudioTracks().length > 0) {
+            try {
+              const ms = new MediaStream(micStream.getAudioTracks());
+              const msrc = audioContext.createMediaStreamSource(ms);
+              msrc.connect(micAnalyser);
+              micAnalyser.connect(destination);
+              hasMixedAudio = true;
+            } catch (e) {
+              console.warn("Could not use mic audio:", e);
+            }
+          }
+
+          // Build final stream: video from display + mixed audio (if present) or fallback to display audio
+          mixedStream = new MediaStream();
+          const videoTrack = displayStream.getVideoTracks()[0];
+          if (videoTrack) mixedStream.addTrack(videoTrack);
+
+          if (hasMixedAudio) {
+            destination.stream
+              .getAudioTracks()
+              .forEach((t) => mixedStream.addTrack(t));
+          } else {
+            // fallback: forward any display audio tracks
+            displayStream
+              .getAudioTracks()
+              .forEach((t) => mixedStream.addTrack(t));
+          }
+
+          // Start meter animation loop
+          const meterDisplayEl = document.getElementById("meterDisplayLevel");
+          const meterMicEl = document.getElementById("meterMicLevel");
+          function updateMeters() {
+            try {
+              if (displayAnalyser) {
+                const data = new Uint8Array(displayAnalyser.frequencyBinCount);
+                displayAnalyser.getByteFrequencyData(data);
+                const max = data.reduce((a, b) => (b > a ? b : a), 0);
+                const pct = Math.min(100, Math.round((max / 255) * 100));
+                if (meterDisplayEl) meterDisplayEl.style.width = pct + "%";
+              }
+              if (micAnalyser) {
+                const data2 = new Uint8Array(micAnalyser.frequencyBinCount);
+                micAnalyser.getByteFrequencyData(data2);
+                const max2 = data2.reduce((a, b) => (b > a ? b : a), 0);
+                const pct2 = Math.min(100, Math.round((max2 / 255) * 100));
+                if (meterMicEl) meterMicEl.style.width = pct2 + "%";
+              }
+            } catch (e) {
+              // ignore during shutdown
+            }
+            meterAnimationId = requestAnimationFrame(updateMeters);
+          }
+          meterAnimationId = requestAnimationFrame(updateMeters);
+
+          mediaRecorder = new MediaRecorder(mixedStream);
+
+          mediaRecorder.ondataavailable = (e) => {
+            if (e.data.size > 0) chunks.push(e.data);
+          };
+
+          mediaRecorder.onstop = async () => {
+            const blob = new Blob(chunks, { type: "video/webm" });
+            chunks = [];
+
+            const url = URL.createObjectURL(blob);
+            preview.src = url;
+            preview.hidden = false;
+
+            // Provide raw WebM for download (no MP4 conversion)
+            if (currentDownloadUrl) URL.revokeObjectURL(currentDownloadUrl);
+            currentDownloadUrl = url;
+            const downloadBtn = document.getElementById("downloadBtn");
+            downloadBtn.href = url;
+            downloadBtn.download = timestampFilename();
+            downloadBtn.textContent = "Download WebM";
+            downloadBtn.classList.remove("hidden");
+            statusEl.textContent =
+              "Recording ready — click 'Download WebM' to save.";
+
+            // Cleanup: stop media tracks and close audio context
+            try {
+              if (displayStream) {
+                displayStream.getTracks().forEach((t) => t.stop());
+                displayStream = null;
+              }
+              if (micStream) {
+                micStream.getTracks().forEach((t) => t.stop());
+                micStream = null;
+              }
+              if (audioContext) {
+                audioContext.close().catch(() => {});
+                audioContext = null;
+              }
+              mixedStream = null;
+            } catch (e) {
+              console.warn("Cleanup error:", e);
+            }
+          };
+
+          mediaRecorder.start();
+          startBtn.classList.add("hidden");
+          stopBtn.classList.remove("hidden");
+          statusEl.textContent = "Recording in progress...";
+        } catch (err) {
+          console.error("Error starting screen recording:", err);
+          // Provide concise, actionable feedback for common errors
+          // Hide spinner and re-enable start button on any error
+          const spinner = document.getElementById("spinner");
+          spinner.classList.add("hidden");
+          spinner.setAttribute("aria-hidden", "true");
+          startBtn.disabled = false;
+
+          if (err && err.name === "NotAllowedError") {
+            statusEl.textContent =
+              "Permission denied. Please allow screen sharing in the browser prompt.";
+          } else if (err && err.name === "NotFoundError") {
+            statusEl.textContent =
+              "No display media found. Make sure you have a screen/window to share.";
+          } else {
+            statusEl.textContent =
+              "Failed to start recording: " +
+              (err && err.message ? err.message : String(err));
+          }
+        }
+      };
+
+      stopBtn.onclick = () => {
+        if (mediaRecorder && mediaRecorder.state !== "inactive")
+          mediaRecorder.stop();
+        startBtn.classList.remove("hidden");
+        stopBtn.classList.add("hidden");
+        statusEl.textContent = "Processing video...";
+
+        // Stop meters
+        if (meterAnimationId) {
+          cancelAnimationFrame(meterAnimationId);
+          meterAnimationId = null;
+        }
+        // Reset meter visuals
+        const meterDisplayEl = document.getElementById("meterDisplayLevel");
+        const meterMicEl = document.getElementById("meterMicLevel");
+        if (meterDisplayEl) meterDisplayEl.style.width = "0%";
+        if (meterMicEl) meterMicEl.style.width = "0%";
+      };
+
+      // Download button behavior: after user clicks, revoke the URL and hide the button.
+      const downloadBtn = document.getElementById("downloadBtn");
+      downloadBtn.addEventListener("click", () => {
+        // Let the browser handle the download; then cleanup the object URL and hide the button.
+        setTimeout(() => {
+          if (currentDownloadUrl) {
+            try {
+              URL.revokeObjectURL(currentDownloadUrl);
+            } catch (e) {
+              /* ignore */
+            }
+            currentDownloadUrl = null;
+          }
+          downloadBtn.classList.add("hidden");
+          downloadBtn.removeAttribute("href");
+          downloadBtn.removeAttribute("download");
+          statusEl.textContent = "Download complete.";
+        }, 1500);
+      });
+
+      // Utility: generate timestamped filename
+      function timestampFilename() {
+        const pad = (n) => String(n).padStart(2, "0");
+        const d = new Date();
+        return `recording-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(
+          d.getDate()
+        )}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(
+          d.getSeconds()
+        )}.webm`;
+      }
+    </script>
+  </body>
+</html>
